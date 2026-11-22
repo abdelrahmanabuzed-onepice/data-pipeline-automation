@@ -1,0 +1,198 @@
+"""JSON schema validation, malformed syntax repair, and structural formatting tool."""
+
+import argparse
+import json
+import os
+import re
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def _repair_json_string(text: str) -> str:
+    """Repair common JSON syntax flaws such as single quotes, trailing commas, and unquoted keys."""
+    # Strip line comments and block comments
+    text = re.sub(r"//.*?$", "", text, flags=re.MULTILINE)
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+
+    # Replace single quotes surrounding strings with double quotes
+    # (simplistic replacement when valid JSON string format is expected)
+    text = re.sub(r"\'([^\'\\]*(?:\\.[^\'\\]*)*)\'", r'"\1"', text)
+
+    # Remove trailing commas before closing braces or brackets
+    text = re.sub(r",\s*([\]\}])", r"\1", text)
+
+    # Quote unquoted alphanumeric object keys: e.g. { foo: 123 } -> { "foo": 123 }
+    text = re.sub(r"([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:", r'\1"\2":', text)
+
+    return text.strip()
+
+
+def _validate_against_schema(data: Any, schema: Dict[str, Any], path: str = "") -> List[str]:
+    """Basic JSON schema structural validation without external dependencies."""
+    errors: List[str] = []
+    expected_type = schema.get("type")
+
+    type_map = {
+        "string": str,
+        "integer": int,
+        "number": (int, float),
+        "boolean": bool,
+        "array": list,
+        "object": dict,
+        "null": type(None),
+    }
+
+    if expected_type in type_map:
+        py_type = type_map[expected_type]
+        if expected_type == "integer" and isinstance(data, bool):
+            errors.append(f"{path or 'root'}: Expected integer, got boolean")
+        elif not isinstance(data, py_type):
+            errors.append(f"{path or 'root'}: Expected {expected_type}, got {type(data).__name__}")
+            return errors
+
+    if isinstance(data, dict):
+        required = schema.get("required", [])
+        for field in required:
+            if field not in data:
+                errors.append(f"{path or 'root'}: Missing required property '{field}'")
+
+        properties = schema.get("properties", {})
+        for prop, prop_schema in properties.items():
+            if prop in data:
+                errors.extend(
+                    _validate_against_schema(
+                        data[prop], prop_schema, path=f"{path}.{prop}" if path else prop
+                    )
+                )
+
+    elif isinstance(data, list):
+        items_schema = schema.get("items")
+        if items_schema and isinstance(items_schema, dict):
+            for idx, item in enumerate(data):
+                errors.extend(
+                    _validate_against_schema(
+                        item, items_schema, path=f"{path}[{idx}]"
+                    )
+                )
+
+    return errors
+
+
+def execute_json_schema_validator_repair(
+    input_path: str,
+    schema_path: Optional[str] = None,
+    repair: bool = True,
+    output_path: Optional[str] = None,
+    indent: int = 2,
+) -> Dict[str, Any]:
+    """Validate JSON data against schema with automated syntax repair and formatting.
+
+    Args:
+        input_path: Path to target JSON document.
+        schema_path: Optional path to JSON schema file.
+        repair: Enable automated recovery for malformed syntax.
+        output_path: Optional path to write repaired/formatted JSON.
+        indent: Indentation spaces for output.
+
+    Returns:
+        Structured dictionary with validation status and diagnostics.
+    """
+    if not os.path.isfile(input_path):
+        raise FileNotFoundError(f"Input JSON file not found: {input_path}")
+
+    with open(input_path, mode="r", encoding="utf-8", errors="replace") as f:
+        raw_content = f.read()
+
+    data: Any = None
+    was_repaired = False
+    parse_error: Optional[str] = None
+
+    try:
+        data = json.loads(raw_content)
+    except json.JSONDecodeError as err:
+        parse_error = str(err)
+        if repair:
+            repaired_text = _repair_json_string(raw_content)
+            try:
+                data = json.loads(repaired_text)
+                was_repaired = True
+            except json.JSONDecodeError as err2:
+                return {
+                    "status": "failed",
+                    "valid": False,
+                    "repaired": False,
+                    "error": f"JSON syntax repair failed: {err2}",
+                    "original_error": parse_error,
+                }
+        else:
+            return {
+                "status": "failed",
+                "valid": False,
+                "repaired": False,
+                "error": parse_error,
+            }
+
+    validation_errors: List[str] = []
+    if schema_path and os.path.isfile(schema_path):
+        with open(schema_path, mode="r", encoding="utf-8") as sf:
+            schema_data = json.load(sf)
+        validation_errors = _validate_against_schema(data, schema_data)
+
+    if output_path and data is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        with open(output_path, mode="w", encoding="utf-8") as out_f:
+            json.dump(data, out_f, indent=indent)
+
+    return {
+        "status": "success" if not validation_errors else "validation_error",
+        "valid": len(validation_errors) == 0,
+        "repaired": was_repaired,
+        "validation_errors": validation_errors,
+        "output_path": output_path,
+        "record_type": type(data).__name__,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build command line argument parser."""
+    parser = argparse.ArgumentParser(
+        description="JSON schema validation, malformed syntax repair, and pretty printing."
+    )
+    parser.add_argument("--input", "-i", required=True, help="Path to input JSON file")
+    parser.add_argument("--schema", "-s", help="Path to JSON schema file")
+    parser.add_argument(
+        "--no-repair",
+        dest="repair",
+        action="store_false",
+        help="Disable auto-repair of syntax errors",
+    )
+    parser.add_argument("--output", "-o", help="Path to output formatted JSON file")
+    parser.add_argument("--indent", type=int, default=2, help="Indentation spaces")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Main CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        result = execute_json_schema_validator_repair(
+            input_path=args.input,
+            schema_path=args.schema,
+            repair=args.repair,
+            output_path=args.output,
+            indent=args.indent,
+        )
+        if result["valid"]:
+            print(f"Validation successful (repaired: {result['repaired']})")
+            return 0
+        else:
+            print(f"Validation errors: {result.get('validation_errors', [result.get('error')])}")
+            return 1
+    except Exception as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

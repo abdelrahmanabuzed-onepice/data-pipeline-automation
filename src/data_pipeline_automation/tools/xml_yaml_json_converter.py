@@ -1,0 +1,316 @@
+"""Bi-directional data interchange converter between XML, YAML, and JSON structures."""
+
+import argparse
+import json
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+from typing import Any, Dict, List, Optional, Union
+
+
+def _parse_simple_yaml(text: str) -> Any:
+    """Lightweight native YAML parser for basic nested key-value pairs, lists, and primitives."""
+    try:
+        import yaml
+        return yaml.safe_load(text)
+    except ImportError:
+        pass
+
+    # Standard-library fallback parser for indented key-value mappings
+    lines = [line.rstrip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if not lines:
+        return {}
+
+    # Recursive indentation-based parse
+    def parse_block(line_indices: List[int]) -> Any:
+        if not line_indices:
+            return {}
+
+        first_line = lines[line_indices[0]]
+        is_list = first_line.lstrip().startswith("- ")
+        base_indent = len(first_line) - len(first_line.lstrip())
+
+        if is_list:
+            items = []
+            current_group: List[int] = []
+            for idx in line_indices:
+                line = lines[idx]
+                indent = len(line) - len(line.lstrip())
+                if indent == base_indent and line.lstrip().startswith("- "):
+                    if current_group:
+                        items.append(parse_item(current_group))
+                        current_group = []
+                current_group.append(idx)
+            if current_group:
+                items.append(parse_item(current_group))
+            return items
+        else:
+            obj: Dict[str, Any] = {}
+            current_key = None
+            current_group = []
+            for idx in line_indices:
+                line = lines[idx]
+                indent = len(line) - len(line.lstrip())
+                if indent == base_indent and ":" in line:
+                    if current_key:
+                        obj[current_key] = parse_item(current_group)
+                        current_group = []
+                    parts = line.strip().split(":", 1)
+                    current_key = parts[0].strip()
+                    val = parts[1].strip()
+                    if val:
+                        obj[current_key] = _cast_primitive(val)
+                        current_key = None
+                    else:
+                        current_group = []
+                else:
+                    if current_key:
+                        current_group.append(idx)
+            if current_key:
+                obj[current_key] = parse_item(current_group)
+            return obj
+
+    def parse_item(group: List[int]) -> Any:
+        if not group:
+            return None
+        head = lines[group[0]].strip()
+        if head.startswith("- "):
+            rem = head[2:].strip()
+            if not group[1:] and rem:
+                return _cast_primitive(rem)
+            rest = [lines[group[0]][len(lines[group[0]]) - len(head) + 2:]] + [lines[i] for i in group[1:]]
+            # sub-parse
+            temp_lines = [r for r in rest if r.strip()]
+            return _parse_simple_yaml("\n".join(temp_lines))
+        return parse_block(group)
+
+    return parse_block(list(range(len(lines))))
+
+
+def _cast_primitive(val: str) -> Any:
+    """Cast string value to numeric, boolean, null, or string."""
+    val = val.strip()
+    if val.lower() == "true":
+        return True
+    if val.lower() == "false":
+        return False
+    if val.lower() in ("null", "~"):
+        return None
+    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+        return val[1:-1]
+    try:
+        return int(val)
+    except ValueError:
+        pass
+    try:
+        return float(val)
+    except ValueError:
+        pass
+    return val
+
+
+def _dump_simple_yaml(data: Any, indent: int = 0) -> str:
+    """Lightweight native YAML emitter."""
+    try:
+        import yaml
+        return yaml.dump(data, sort_keys=False, default_flow_style=False)
+    except ImportError:
+        pass
+
+    spacing = " " * indent
+    if isinstance(data, dict):
+        lines = []
+        for k, v in data.items():
+            if isinstance(v, (dict, list)):
+                lines.append(f"{spacing}{k}:")
+                lines.append(_dump_simple_yaml(v, indent + 2))
+            else:
+                lines.append(f"{spacing}{k}: {_format_yaml_val(v)}")
+        return "\n".join(lines)
+    elif isinstance(data, list):
+        lines = []
+        for item in data:
+            if isinstance(item, (dict, list)):
+                lines.append(f"{spacing}-")
+                lines.append(_dump_simple_yaml(item, indent + 2))
+            else:
+                lines.append(f"{spacing}- {_format_yaml_val(item)}")
+        return "\n".join(lines)
+    else:
+        return f"{spacing}{_format_yaml_val(data)}"
+
+
+def _format_yaml_val(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    s = str(val)
+    if any(c in s for c in ":#[]{},"):
+        return f'"{s}"'
+    return s
+
+
+def _elem_to_dict(elem: ET.Element) -> Any:
+    """Convert XML ElementTree element to native dict representation."""
+    d: Dict[str, Any] = {}
+    if elem.attrib:
+        d["@attributes"] = elem.attrib
+
+    children = list(elem)
+    if children:
+        child_dict: Dict[str, Any] = {}
+        for child in children:
+            child_val = _elem_to_dict(child)
+            if child.tag in child_dict:
+                if not isinstance(child_dict[child.tag], list):
+                    child_dict[child.tag] = [child_dict[child.tag]]
+                child_dict[child.tag].append(child_val)
+            else:
+                child_dict[child.tag] = child_val
+        d.update(child_dict)
+    elif elem.text and elem.text.strip():
+        text = elem.text.strip()
+        if d:
+            d["#text"] = _cast_primitive(text)
+        else:
+            return _cast_primitive(text)
+
+    return d
+
+
+def _dict_to_elem(tag: str, d: Any) -> ET.Element:
+    """Convert native dict representation to XML Element."""
+    elem = ET.Element(tag)
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if k == "@attributes" and isinstance(v, dict):
+                for attr_k, attr_v in v.items():
+                    elem.set(attr_k, str(attr_v))
+            elif k == "#text":
+                elem.text = str(v)
+            elif isinstance(v, list):
+                for item in v:
+                    elem.append(_dict_to_elem(k, item))
+            else:
+                elem.append(_dict_to_elem(k, v))
+    else:
+        elem.text = str(d) if d is not None else ""
+    return elem
+
+
+def execute_xml_yaml_json_converter(
+    input_path: str,
+    output_path: str,
+    output_format: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Perform bi-directional conversion across XML, YAML, and JSON files.
+
+    Args:
+        input_path: Source file path.
+        output_path: Target destination path.
+        output_format: Target format ('json', 'yaml', 'xml'). Auto-inferred if None.
+
+    Returns:
+        Structured result dictionary.
+    """
+    if not os.path.isfile(input_path):
+        raise FileNotFoundError(f"Input file not found: {input_path}")
+
+    # Determine input format
+    in_ext = os.path.splitext(input_path)[1].lower().lstrip(".")
+    if in_ext in ("yml", "yaml"):
+        input_fmt = "yaml"
+    elif in_ext == "xml":
+        input_fmt = "xml"
+    else:
+        input_fmt = "json"
+
+    # Determine output format
+    if not output_format:
+        out_ext = os.path.splitext(output_path)[1].lower().lstrip(".")
+        if out_ext in ("yml", "yaml"):
+            output_format = "yaml"
+        elif out_ext == "xml":
+            output_format = "xml"
+        else:
+            output_format = "json"
+    output_format = output_format.lower()
+
+    with open(input_path, mode="r", encoding="utf-8", errors="replace") as f:
+        content = f.read()
+
+    # Parse input into Python object
+    data: Any = None
+    if input_fmt == "json":
+        data = json.loads(content)
+    elif input_fmt == "yaml":
+        data = _parse_simple_yaml(content)
+    elif input_fmt == "xml":
+        root = ET.fromstring(content)
+        data = {root.tag: _elem_to_dict(root)}
+
+    # Serialize output
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
+    with open(output_path, mode="w", encoding="utf-8") as out_f:
+        if output_format == "json":
+            json.dump(data, out_f, indent=2)
+        elif output_format == "yaml":
+            out_f.write(_dump_simple_yaml(data))
+        elif output_format == "xml":
+            if isinstance(data, dict) and len(data) == 1:
+                root_tag = list(data.keys())[0]
+                root_elem = _dict_to_elem(root_tag, data[root_tag])
+            else:
+                root_elem = _dict_to_elem("root", data)
+            ET.indent(root_elem, space="  ")
+            out_f.write(ET.tostring(root_elem, encoding="unicode"))
+
+    return {
+        "status": "success",
+        "input_format": input_fmt,
+        "output_format": output_format,
+        "input_path": input_path,
+        "output_path": output_path,
+        "record_type": type(data).__name__,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build command line argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Bi-directional lossless data interchange converter for XML, YAML, and JSON."
+    )
+    parser.add_argument("--input", "-i", required=True, help="Path to input file")
+    parser.add_argument("--output", "-o", required=True, help="Path to output file")
+    parser.add_argument(
+        "--format",
+        "-f",
+        choices=["json", "yaml", "xml"],
+        help="Target serialization format (inferred from file extension if omitted)",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Main CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        res = execute_xml_yaml_json_converter(
+            input_path=args.input,
+            output_path=args.output,
+            output_format=args.format,
+        )
+        print(f"Successfully converted {res['input_format'].upper()} -> {res['output_format'].upper()}: {res['output_path']}")
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
