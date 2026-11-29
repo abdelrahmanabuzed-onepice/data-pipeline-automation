@@ -14,6 +14,7 @@ def execute_csv_excel_deduper_transformer(
     dedupe_columns: Optional[List[str]] = None,
     trim_whitespace: bool = True,
     case_transform: Optional[str] = None,
+    case_insensitive: bool = True,
 ) -> Dict[str, Any]:
     """Execute deduplication, whitespace trimming, and column transformations.
 
@@ -58,10 +59,11 @@ def execute_csv_excel_deduper_transformer(
                 val = val.title()
             processed_row[col] = val
 
-        if dedupe_columns:
-            key = tuple(processed_row.get(c, "") for c in dedupe_columns)
-        else:
-            key = tuple(processed_row.get(c, "") for c in fieldnames)
+        key_cols = dedupe_columns or fieldnames
+        key = tuple(
+            (processed_row.get(c, "").lower() if case_insensitive else processed_row.get(c, ""))
+            for c in key_cols
+        )
 
         if key not in seen_keys:
             seen_keys.add(key)
@@ -111,6 +113,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["lower", "upper", "title"],
         help="Apply uniform case transformation to all text values",
     )
+    parser.add_argument(
+        "--case-sensitive",
+        dest="case_insensitive",
+        action="store_false",
+        help="Use case-sensitive key matching when deduplicating rows",
+    )
     return parser
 
 
@@ -125,6 +133,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             dedupe_columns=args.dedupe_columns,
             trim_whitespace=args.trim_whitespace,
             case_transform=args.case,
+            case_insensitive=args.case_insensitive,
         )
         print(f"Processed: {result['initial_rows']} -> {result['final_rows']} rows ({result['duplicates_removed']} duplicates removed)")
         return 0

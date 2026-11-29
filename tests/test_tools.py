@@ -40,6 +40,17 @@ def test_tool_01_deduper(tmp_path):
     assert res["duplicates_removed"] == 1
 
 
+def test_tool_01_deduper_case_insensitive(tmp_path):
+    csv_file = tmp_path / "case.csv"
+    csv_file.write_text("email\na@x.com\nA@X.com\n", encoding="utf-8")
+    res = execute_csv_excel_deduper_transformer(
+        input_path=str(csv_file),
+        dedupe_columns=["email"],
+    )
+    assert res["final_rows"] == 1
+    assert res["duplicates_removed"] == 1
+
+
 def test_tool_02_json_repair(tmp_path):
     # Malformed JSON with trailing comma, single quotes, unquoted keys
     bad_json = "{ name: 'Test Server', port: 8080, }"
