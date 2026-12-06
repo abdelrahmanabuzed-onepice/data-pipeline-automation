@@ -107,10 +107,17 @@ def execute_sqlite_batch_loader(
     if not safe_table or safe_table[0].isdigit():
         safe_table = f"t_{safe_table or 'records'}"
     safe_columns = []
+    seen_cols = set()
     for i, col in enumerate(columns):
         cleaned = "".join(c for c in col if c.isalnum() or c == "_") or f"col_{i}"
         if cleaned[0].isdigit():
             cleaned = f"col_{i}_{cleaned}"
+        base_col = cleaned
+        suffix = 2
+        while cleaned in seen_cols:
+            cleaned = f"{base_col}_{suffix}"
+            suffix += 1
+        seen_cols.add(cleaned)
         safe_columns.append(cleaned)
 
     # Infer column types using up to 100 sample rows
@@ -122,10 +129,11 @@ def execute_sqlite_batch_loader(
         col_defs.append(f'"{col}" {col_type}')
 
     os.makedirs(os.path.dirname(os.path.abspath(db_path)) or ".", exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30.0)
     cursor = conn.cursor()
 
     try:
+        cursor.execute("PRAGMA busy_timeout = 30000;")
         if enable_wal:
             cursor.execute("PRAGMA journal_mode = WAL;")
             cursor.execute("PRAGMA synchronous = NORMAL;")

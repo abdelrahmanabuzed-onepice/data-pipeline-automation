@@ -447,5 +447,57 @@ def test_mena_arabic_phone_e164_batch_formula_bom_and_unicode_converter(tmp_path
     ) == "C:/Users/[REDACTED-USER]/x Basic docs Proxy-Authorization: Basic [REDACTED-SECRET]"
 
 
+def test_privacy_kv_prose_json_schema_formats_and_sqlite_duplicate_columns(tmp_path):
+    from data_pipeline_automation.tools._privacy import sanitize_log_text
+
+    sample = (
+        'Authorization: rawtok444 X-Goog-Api-Key: goog_9988 '
+        'password="qSec!" "client_secret": "sec_12345" ghs_serviceToken1234 '
+        'Basic docs explain Token bucket and Password failed prose'
+    )
+    once = sanitize_log_text(sample)
+    assert once == sanitize_log_text(once)
+    assert "Authorization: [REDACTED-SECRET]" in once
+    assert "rawtok444" not in once
+    assert "goog_9988" not in once
+    assert 'password="[REDACTED-SECRET]"' in once
+    assert "qSec!" not in once
+    assert '"client_secret": "[REDACTED-SECRET]"' in once
+    assert "sec_12345" not in once
+    assert "ghs_serviceToken1234" not in once
+    assert "Basic docs explain Token bucket and Password failed prose" in once
+
+    # JSON schema format + uniqueItems validation
+    s_data = tmp_path / "fmt.json"
+    s_schema = tmp_path / "fmt_schema.json"
+    s_data.write_text('{"email": "bad-mail", "ip": "999.1.1.1", "ids": ["a", "a"]}', encoding="utf-8")
+    s_schema.write_text(
+        json.dumps({
+            "type": "object",
+            "properties": {
+                "email": {"type": "string", "format": "email"},
+                "ip": {"type": "string", "format": "ipv4"},
+                "ids": {"type": "array", "uniqueItems": True},
+            },
+        }),
+        encoding="utf-8",
+    )
+    val = execute_json_schema_validator_repair(input_path=str(s_data), schema_path=str(s_schema), repair=False)
+    assert val["valid"] is False
+    joined_errs = " | ".join(val["validation_errors"])
+    assert "email format" in joined_errs
+    assert "ipv4 format" in joined_errs
+    assert "uniqueItems" in joined_errs
+
+    # SQLite loader handles colliding sanitized headers ("user_id", "user_id!") without crashing
+    dup_csv = tmp_path / "dup_cols.csv"
+    dup_csv.write_text("user_id,user_id!,note\n1,2,ok\n", encoding="utf-8")
+    dup_db = tmp_path / "dup.sqlite"
+    loaded = execute_sqlite_batch_loader(db_path=str(dup_db), table_name="items", input_path=str(dup_csv))
+    assert loaded["columns"] == ["user_id", "user_id_2", "note"]
+    assert loaded["rows_inserted"] == 1
+
+
+
 
 

@@ -58,8 +58,25 @@ def _validate_against_schema(data: Any, schema: Dict[str, Any], path: str = "") 
             errors.append(f"{path or 'root'}: Length {len(data)} < minLength {schema['minLength']}")
         if "maxLength" in schema and len(data) > int(schema["maxLength"]):
             errors.append(f"{path or 'root'}: Length {len(data)} > maxLength {schema['maxLength']}")
-        if "pattern" in schema and not re.search(str(schema["pattern"]), data):
-            errors.append(f"{path or 'root'}: Value does not match pattern {schema['pattern']!r}")
+        if "pattern" in schema:
+            try:
+                if not re.search(str(schema["pattern"]), data):
+                    errors.append(f"{path or 'root'}: Value does not match pattern {schema['pattern']!r}")
+            except re.error as exc:
+                errors.append(f"{path or 'root'}: Invalid schema regex pattern ({exc})")
+        fmt = schema.get("format")
+        if fmt == "email" and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", data):
+            errors.append(f"{path or 'root'}: Value does not match email format")
+        elif fmt == "uuid" and not re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", data):
+            errors.append(f"{path or 'root'}: Value does not match uuid format")
+        elif fmt in ("ipv4", "ipv6"):
+            import ipaddress
+            try:
+                addr = ipaddress.ip_address(data)
+                if (fmt == "ipv4" and addr.version != 4) or (fmt == "ipv6" and addr.version != 6):
+                    errors.append(f"{path or 'root'}: Value does not match {fmt} format")
+            except ValueError:
+                errors.append(f"{path or 'root'}: Value does not match {fmt} format")
     elif isinstance(data, (int, float)) and not isinstance(data, bool):
         if "minimum" in schema and data < schema["minimum"]:
             errors.append(f"{path or 'root'}: Value {data} < minimum {schema['minimum']}")
@@ -89,6 +106,14 @@ def _validate_against_schema(data: Any, schema: Dict[str, Any], path: str = "") 
             errors.append(f"{path or 'root'}: Items {len(data)} < minItems {schema['minItems']}")
         if "maxItems" in schema and len(data) > int(schema["maxItems"]):
             errors.append(f"{path or 'root'}: Items {len(data)} > maxItems {schema['maxItems']}")
+        if schema.get("uniqueItems") is True:
+            seen_items = set()
+            for item in data:
+                marker = json.dumps(item, sort_keys=True, default=str) if isinstance(item, (dict, list)) else f"{type(item).__name__}:{item!r}"
+                if marker in seen_items:
+                    errors.append(f"{path or 'root'}: Duplicate item violates uniqueItems constraint")
+                    break
+                seen_items.add(marker)
         items_schema = schema.get("items")
         if items_schema and isinstance(items_schema, dict):
             for idx, item in enumerate(data):
