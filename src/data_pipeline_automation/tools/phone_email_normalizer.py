@@ -1,11 +1,20 @@
 """International phone number (E.164) and email (RFC 5322) normalization and validation utility."""
 
+from __future__ import annotations
+
 import argparse
 import csv
 import os
 import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
+
+from data_pipeline_automation.tools._privacy import (
+    csv_safe_cell,
+    sanitize_log_text,
+)
+
+_ARABIC_DIGITS_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 EMAIL_REGEX = re.compile(
     r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$"
@@ -56,8 +65,8 @@ def normalize_email(email_str: str) -> Dict[str, Any]:
 
 
 def normalize_phone(phone_str: str, default_country: str = "US") -> Dict[str, Any]:
-    """Normalize a phone number to standard E.164 international format (+<country><number>)."""
-    raw = phone_str.strip()
+    """Normalize a phone number (including MENA trunk 0 / 00 / Arabic numerals) to E.164."""
+    raw = phone_str.strip().translate(_ARABIC_DIGITS_TRANS)
     digits = re.sub(r"\D", "", raw)
     country_code = COUNTRY_PREFIX_MAP.get(default_country.upper(), "1")
 
@@ -68,13 +77,23 @@ def normalize_phone(phone_str: str, default_country: str = "US") -> Dict[str, An
         if 8 <= len(digits) <= 15:
             normalized = f"+{digits}"
             valid = True
-    elif len(digits) == 10:
-        # Default local number, attach country prefix
-        normalized = f"+{country_code}{digits}"
-        valid = True
-    elif len(digits) == 11 and digits.startswith(country_code):
+    elif raw.startswith("00") and len(digits) >= 10:
+        intl = digits[2:]
+        if 8 <= len(intl) <= 15:
+            normalized = f"+{intl}"
+            valid = True
+    elif digits.startswith(country_code) and (
+        len(country_code) + 10 <= len(digits) <= 15
+        or (len(country_code) >= 2 and len(country_code) + 8 <= len(digits) <= 15)
+    ):
         normalized = f"+{digits}"
         valid = True
+    elif digits.startswith("0"):
+        national = digits.lstrip("0")
+        total_len = len(country_code) + len(national)
+        if 7 <= len(national) <= 14 and 8 <= total_len <= 15:
+            normalized = f"+{country_code}{national}"
+            valid = True
     elif 8 <= len(digits) <= 15:
         normalized = f"+{country_code}{digits}"
         valid = True
@@ -94,6 +113,7 @@ def execute_phone_email_normalizer(
     email: Optional[str] = None,
     default_country: str = "US",
     output_path: Optional[str] = None,
+    excel_bom: bool = False,
 ) -> Dict[str, Any]:
     """Execute normalization and validation across input single values or CSV batches.
 
@@ -118,9 +138,9 @@ def execute_phone_email_normalizer(
         records.append(item)
 
     if input_path and os.path.isfile(input_path):
-        with open(input_path, mode="r", encoding="utf-8", errors="replace") as f:
+        with open(input_path, mode="r", encoding="utf-8-sig", errors="replace", newline="") as f:
             reader = csv.DictReader(f)
-            fieldnames = reader.fieldnames or []
+            fieldnames = list(reader.fieldnames or [])
             
             # Find candidate columns
             phone_col = next((c for c in fieldnames if "phone" in c.lower() or "mobile" in c.lower() or "tel" in c.lower()), None)
@@ -138,12 +158,18 @@ def execute_phone_email_normalizer(
                 row["phone_valid"] = str(norm_p["valid"])
                 row["normalized_email"] = norm_e["normalized"]
                 row["email_valid"] = str(norm_e["valid"])
-                batch_rows.append(row)
+                safe_row = {
+                    k: csv_safe_cell(sanitize_log_text(str(v)) if v is not None else "")
+                    for k, v in row.items()
+                    if k is not None
+                }
+                batch_rows.append(safe_row)
 
             if output_path and batch_rows:
-                os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+                os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
                 out_fields = list(fieldnames) + ["normalized_phone", "phone_valid", "normalized_email", "email_valid"]
-                with open(output_path, mode="w", encoding="utf-8", newline="") as out_f:
+                out_enc = "utf-8-sig" if excel_bom else "utf-8"
+                with open(output_path, mode="w", encoding=out_enc, newline="") as out_f:
                     writer = csv.DictWriter(out_f, fieldnames=out_fields)
                     writer.writeheader()
                     writer.writerows(batch_rows)
@@ -152,7 +178,7 @@ def execute_phone_email_normalizer(
                 "status": "success",
                 "batch_mode": True,
                 "rows_processed": len(batch_rows),
-                "output_path": output_path,
+                "output_path": sanitize_log_text(output_path) if output_path else None,
             }
 
     return {
@@ -172,6 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--country", "-c", default="US", help="Default ISO country code (e.g. US, GB, EG)")
     parser.add_argument("--input", "-i", help="Path to batch CSV file")
     parser.add_argument("--output", "-o", help="Path to output CSV destination")
+    parser.add_argument("--excel-bom", action="store_true", help="Write UTF-8-SIG BOM for Arabic Excel CSV compatibility")
     return parser
 
 
@@ -186,6 +213,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             email=args.email,
             default_country=args.country,
             output_path=args.output,
+            excel_bom=args.excel_bom,
         )
         print(f"Result: {result['status']}")
         if not result.get("batch_mode"):

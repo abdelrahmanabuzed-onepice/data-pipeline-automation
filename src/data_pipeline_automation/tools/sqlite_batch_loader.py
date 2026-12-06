@@ -1,5 +1,7 @@
 """High-performance SQLite batch loader for CSV and JSON datasets with automatic schema inference and WAL configuration."""
 
+from __future__ import annotations
+
 import argparse
 import csv
 import json
@@ -7,13 +9,19 @@ import os
 import sqlite3
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
+
+from data_pipeline_automation.tools._privacy import sanitize_log_text
 
 
 def _infer_sql_type(values: List[str]) -> str:
-    """Infer SQLite column data type from string sample values."""
+    """Infer SQLite column data type from string sample values while preserving zero-padded codes."""
     non_empty = [v.strip() for v in values if v and v.strip()]
     if not non_empty:
+        return "TEXT"
+
+    # Preserve zero-padded phone numbers, PINs, or ZIP codes as TEXT
+    if any(len(v) > 1 and v.startswith("0") and v.isdigit() for v in non_empty):
         return "TEXT"
 
     is_int = True
@@ -60,16 +68,18 @@ def execute_sqlite_batch_loader(
     Returns:
         Structured dictionary reporting load statistics.
     """
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1.")
     if not os.path.isfile(input_path):
-        raise FileNotFoundError(f"Input file not found: {input_path}")
+        raise FileNotFoundError(f"Input file not found: {sanitize_log_text(input_path)}")
 
     start_time = time.perf_counter()
     rows_to_insert: List[List[Any]] = []
     columns: List[str] = []
 
-    # Read data from file
+    # Read data from file with UTF-8-SIG BOM tolerance for Windows/Arabic CSVs
     if input_path.endswith(".json"):
-        with open(input_path, mode="r", encoding="utf-8") as jf:
+        with open(input_path, mode="r", encoding="utf-8-sig") as jf:
             raw_data = json.load(jf)
             if isinstance(raw_data, list) and raw_data and isinstance(raw_data[0], dict):
                 columns = list(raw_data[0].keys())
@@ -81,21 +91,27 @@ def execute_sqlite_batch_loader(
             else:
                 raise ValueError("JSON file must contain an array of objects or an object")
     else:
-        with open(input_path, mode="r", encoding="utf-8", errors="replace") as f:
+        with open(input_path, mode="r", encoding="utf-8-sig", errors="replace", newline="") as f:
             reader = csv.reader(f)
             header = next(reader, None)
             if not header:
                 raise ValueError("Empty CSV file")
             columns = [c.strip() for c in header]
             for r in reader:
-                # Pad short rows
                 if len(r) < len(columns):
                     r = r + [""] * (len(columns) - len(r))
                 rows_to_insert.append(r[:len(columns)])
 
     # Ensure valid SQLite identifiers
     safe_table = "".join(c for c in table_name if c.isalnum() or c == "_")
-    safe_columns = ["".join(c for c in col if c.isalnum() or c == "_") or f"col_{i}" for i, col in enumerate(columns)]
+    if not safe_table or safe_table[0].isdigit():
+        safe_table = f"t_{safe_table or 'records'}"
+    safe_columns = []
+    for i, col in enumerate(columns):
+        cleaned = "".join(c for c in col if c.isalnum() or c == "_") or f"col_{i}"
+        if cleaned[0].isdigit():
+            cleaned = f"col_{i}_{cleaned}"
+        safe_columns.append(cleaned)
 
     # Infer column types using up to 100 sample rows
     sample_size = min(len(rows_to_insert), 100)
@@ -114,29 +130,28 @@ def execute_sqlite_batch_loader(
             cursor.execute("PRAGMA journal_mode = WAL;")
             cursor.execute("PRAGMA synchronous = NORMAL;")
 
-        if drop_existing:
-            cursor.execute(f'DROP TABLE IF EXISTS "{safe_table}"')
+        with conn:
+            if drop_existing:
+                cursor.execute(f'DROP TABLE IF EXISTS "{safe_table}"')
 
-        create_sql = f'CREATE TABLE IF NOT EXISTS "{safe_table}" ({", ".join(col_defs)});'
-        cursor.execute(create_sql)
+            create_sql = f'CREATE TABLE IF NOT EXISTS "{safe_table}" ({", ".join(col_defs)});'
+            cursor.execute(create_sql)
 
-        placeholders = ", ".join(["?"] * len(safe_columns))
-        insert_sql = f'INSERT INTO "{safe_table}" ({", ".join([f"{c}" for c in safe_columns])}) VALUES ({placeholders})'
+            placeholders = ", ".join(["?"] * len(safe_columns))
+            quoted_cols = ", ".join([f'"{c}"' for c in safe_columns])
+            insert_sql = f'INSERT INTO "{safe_table}" ({quoted_cols}) VALUES ({placeholders})'
 
-        # Batch execution
-        total_rows = len(rows_to_insert)
-        for i in range(0, total_rows, batch_size):
-            chunk = rows_to_insert[i : i + batch_size]
-            cursor.executemany(insert_sql, chunk)
-            conn.commit()
-
+            total_rows = len(rows_to_insert)
+            for i in range(0, total_rows, batch_size):
+                chunk = rows_to_insert[i : i + batch_size]
+                cursor.executemany(insert_sql, chunk)
     finally:
         conn.close()
 
     elapsed = time.perf_counter() - start_time
     return {
         "status": "success",
-        "database": db_path,
+        "database": sanitize_log_text(db_path),
         "table": safe_table,
         "rows_inserted": len(rows_to_insert),
         "columns": safe_columns,

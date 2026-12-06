@@ -1,5 +1,7 @@
 """Bi-directional data interchange converter between XML, YAML, and JSON structures."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -7,6 +9,19 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Union
+
+_XML_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+def _safe_parse_xml(xml_text: str) -> ET.Element:
+    """Parse XML safely while blocking external DTD/ENTITY declarations (XXE defense)."""
+    if _XML_DTD_RE.search(xml_text):
+        raise ValueError("XML DTD/ENTITY declarations are rejected to prevent XXE/entity expansion.")
+    try:
+        import defusedxml.ElementTree as DET  # type: ignore
+        return DET.fromstring(xml_text)
+    except ImportError:
+        return ET.fromstring(xml_text)
 
 
 def _parse_simple_yaml(text: str) -> Any:
@@ -114,7 +129,7 @@ def _dump_simple_yaml(data: Any, indent: int = 0) -> str:
     """Lightweight native YAML emitter."""
     try:
         import yaml
-        return yaml.dump(data, sort_keys=False, default_flow_style=False)
+        return yaml.dump(data, sort_keys=False, default_flow_style=False, allow_unicode=True)
     except ImportError:
         pass
 
@@ -239,6 +254,8 @@ def execute_xml_yaml_json_converter(
         else:
             output_format = "json"
     output_format = output_format.lower()
+    if output_format not in ("json", "yaml", "xml"):
+        raise ValueError(f"Unsupported output_format: {output_format}")
 
     with open(input_path, mode="r", encoding="utf-8", errors="replace") as f:
         content = f.read()
@@ -250,14 +267,14 @@ def execute_xml_yaml_json_converter(
     elif input_fmt == "yaml":
         data = _parse_simple_yaml(content)
     elif input_fmt == "xml":
-        root = ET.fromstring(content)
+        root = _safe_parse_xml(content)
         data = {root.tag: _elem_to_dict(root)}
 
     # Serialize output
     os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
     with open(output_path, mode="w", encoding="utf-8") as out_f:
         if output_format == "json":
-            json.dump(data, out_f, indent=2)
+            json.dump(data, out_f, indent=2, ensure_ascii=False)
         elif output_format == "yaml":
             out_f.write(_dump_simple_yaml(data))
         elif output_format == "xml":

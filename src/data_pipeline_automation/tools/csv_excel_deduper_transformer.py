@@ -1,11 +1,21 @@
 """High-throughput CSV and tabular data deduplicator, cleaner, and transformer."""
 
+from __future__ import annotations
+
 import argparse
 import csv
-import io
 import os
 import sys
 from typing import Any, Dict, List, Optional
+
+from data_pipeline_automation.tools._privacy import csv_safe_cell
+
+
+def _detect_delimiter(sample: str) -> str:
+    """Detect common CSV delimiter among tab, semicolon, and comma."""
+    counts = {sep: sample.count(sep) for sep in ("\t", ";", ",")}
+    best = max(counts, key=lambda sep: counts[sep])
+    return best if counts[best] > 0 else ","
 
 
 def execute_csv_excel_deduper_transformer(
@@ -15,29 +25,19 @@ def execute_csv_excel_deduper_transformer(
     trim_whitespace: bool = True,
     case_transform: Optional[str] = None,
     case_insensitive: bool = True,
+    sanitize_formulas: bool = True,
+    excel_bom: bool = False,
 ) -> Dict[str, Any]:
-    """Execute deduplication, whitespace trimming, and column transformations.
-
-    Args:
-        input_path: Path to the input tabular/CSV file.
-        output_path: Optional path to save cleaned CSV.
-        dedupe_columns: Column names to evaluate for duplicate detection.
-        trim_whitespace: Strip leading/trailing whitespace from string fields.
-        case_transform: Case transformation ('lower', 'upper', 'title').
-
-    Returns:
-        Structured dictionary containing execution statistics.
-    """
+    """Execute deduplication, whitespace trimming, and Excel-safe CSV transformations."""
     if not os.path.isfile(input_path):
         raise FileNotFoundError(f"Input file not found: {input_path}")
 
-    with open(input_path, mode="r", encoding="utf-8", errors="replace") as f:
-        # Detect delimiter
+    with open(input_path, mode="r", encoding="utf-8-sig", errors="replace") as f:
         sample = f.read(4096)
         f.seek(0)
-        delimiter = "\t" if "\t" in sample and sample.count("\t") > sample.count(",") else ","
+        delimiter = _detect_delimiter(sample)
         reader = csv.DictReader(f, delimiter=delimiter)
-        fieldnames = reader.fieldnames or []
+        fieldnames = [name for name in (reader.fieldnames or []) if name is not None]
         rows = list(reader)
 
     initial_count = len(rows)
@@ -45,8 +45,9 @@ def execute_csv_excel_deduper_transformer(
     cleaned_rows: List[Dict[str, str]] = []
 
     for row in rows:
-        processed_row = {}
-        for col, val in row.items():
+        processed_row: Dict[str, str] = {}
+        for col in fieldnames:
+            val = row.get(col)
             if val is None:
                 val = ""
             if trim_whitespace:
@@ -73,15 +74,22 @@ def execute_csv_excel_deduper_transformer(
 
     if output_path:
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8", newline="") as out_f:
+        out_encoding = "utf-8-sig" if excel_bom else "utf-8"
+        export_rows = (
+            [{k: csv_safe_cell(v) for k, v in r.items()} for r in cleaned_rows]
+            if sanitize_formulas
+            else cleaned_rows
+        )
+        with open(output_path, mode="w", encoding=out_encoding, newline="") as out_f:
             writer = csv.DictWriter(out_f, fieldnames=fieldnames)
             writer.writeheader()
-            writer.writerows(cleaned_rows)
+            writer.writerows(export_rows)
 
     return {
         "status": "success",
         "input_path": input_path,
         "output_path": output_path,
+        "delimiter_detected": delimiter,
         "initial_rows": initial_count,
         "final_rows": len(cleaned_rows),
         "duplicates_removed": duplicates_removed,
@@ -119,6 +127,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Use case-sensitive key matching when deduplicating rows",
     )
+    parser.add_argument(
+        "--excel-bom",
+        action="store_true",
+        help="Include UTF-8 BOM on output CSV for Excel Arabic compatibility",
+    )
     return parser
 
 
@@ -134,8 +147,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             trim_whitespace=args.trim_whitespace,
             case_transform=args.case,
             case_insensitive=args.case_insensitive,
+            excel_bom=args.excel_bom,
         )
-        print(f"Processed: {result['initial_rows']} -> {result['final_rows']} rows ({result['duplicates_removed']} duplicates removed)")
+        print(
+            f"Processed: {result['initial_rows']} -> {result['final_rows']} rows "
+            f"({result['duplicates_removed']} duplicates removed)"
+        )
         return 0
     except Exception as exc:
         sys.stderr.write(f"Error: {exc}\n")

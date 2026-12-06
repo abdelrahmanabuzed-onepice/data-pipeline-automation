@@ -1,5 +1,7 @@
 """Structured log parser and slicer converting unstructured server and application logs into tabular datasets."""
 
+from __future__ import annotations
+
 import argparse
 import csv
 import json
@@ -7,6 +9,8 @@ import os
 import re
 import sys
 from typing import Any, Dict, List, Optional
+
+from data_pipeline_automation.tools._privacy import csv_safe_cell, sanitize_log_text
 
 # Standard web server log formats
 LOG_PATTERNS = {
@@ -31,6 +35,7 @@ def execute_log_regex_slicer(
     custom_regex: Optional[str] = None,
     output_path: Optional[str] = None,
     max_lines: Optional[int] = None,
+    redact_ips: bool = True,
 ) -> Dict[str, Any]:
     """Parse unstructured log lines into structured dictionaries using compiled regex patterns.
 
@@ -67,7 +72,11 @@ def execute_log_regex_slicer(
 
             match = pattern.search(line_str)
             if match:
-                parsed_records.append(match.groupdict())
+                record = {
+                    k: (sanitize_log_text(v, redact_ips=redact_ips) if isinstance(v, str) else v)
+                    for k, v in match.groupdict().items()
+                }
+                parsed_records.append(record)
             else:
                 failed_lines_count += 1
 
@@ -78,10 +87,11 @@ def execute_log_regex_slicer(
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         if output_path.endswith(".csv"):
             keys = list(parsed_records[0].keys())
+            safe_rows = [{k: csv_safe_cell(r.get(k)) for k in keys} for r in parsed_records]
             with open(output_path, mode="w", encoding="utf-8", newline="") as out_f:
                 writer = csv.DictWriter(out_f, fieldnames=keys)
                 writer.writeheader()
-                writer.writerows(parsed_records)
+                writer.writerows(safe_rows)
         else:
             with open(output_path, mode="w", encoding="utf-8") as out_f:
                 json.dump(parsed_records, out_f, indent=2)

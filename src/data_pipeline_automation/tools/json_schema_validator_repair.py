@@ -44,11 +44,27 @@ def _validate_against_schema(data: Any, schema: Dict[str, Any], path: str = "") 
 
     if expected_type in type_map:
         py_type = type_map[expected_type]
-        if expected_type == "integer" and isinstance(data, bool):
-            errors.append(f"{path or 'root'}: Expected integer, got boolean")
+        if expected_type in ("integer", "number") and isinstance(data, bool):
+            errors.append(f"{path or 'root'}: Expected {expected_type}, got boolean")
         elif not isinstance(data, py_type):
             errors.append(f"{path or 'root'}: Expected {expected_type}, got {type(data).__name__}")
             return errors
+
+    if "enum" in schema and data not in schema["enum"]:
+        errors.append(f"{path or 'root'}: Value {data!r} not in allowed enum {schema['enum']}")
+
+    if isinstance(data, str):
+        if "minLength" in schema and len(data) < int(schema["minLength"]):
+            errors.append(f"{path or 'root'}: Length {len(data)} < minLength {schema['minLength']}")
+        if "maxLength" in schema and len(data) > int(schema["maxLength"]):
+            errors.append(f"{path or 'root'}: Length {len(data)} > maxLength {schema['maxLength']}")
+        if "pattern" in schema and not re.search(str(schema["pattern"]), data):
+            errors.append(f"{path or 'root'}: Value does not match pattern {schema['pattern']!r}")
+    elif isinstance(data, (int, float)) and not isinstance(data, bool):
+        if "minimum" in schema and data < schema["minimum"]:
+            errors.append(f"{path or 'root'}: Value {data} < minimum {schema['minimum']}")
+        if "maximum" in schema and data > schema["maximum"]:
+            errors.append(f"{path or 'root'}: Value {data} > maximum {schema['maximum']}")
 
     if isinstance(data, dict):
         required = schema.get("required", [])
@@ -57,6 +73,9 @@ def _validate_against_schema(data: Any, schema: Dict[str, Any], path: str = "") 
                 errors.append(f"{path or 'root'}: Missing required property '{field}'")
 
         properties = schema.get("properties", {})
+        if schema.get("additionalProperties") is False and properties:
+            for extra_key in sorted(set(data.keys()) - set(properties.keys())):
+                errors.append(f"{path or 'root'}: Unexpected additional property '{extra_key}'")
         for prop, prop_schema in properties.items():
             if prop in data:
                 errors.extend(
@@ -66,6 +85,10 @@ def _validate_against_schema(data: Any, schema: Dict[str, Any], path: str = "") 
                 )
 
     elif isinstance(data, list):
+        if "minItems" in schema and len(data) < int(schema["minItems"]):
+            errors.append(f"{path or 'root'}: Items {len(data)} < minItems {schema['minItems']}")
+        if "maxItems" in schema and len(data) > int(schema["maxItems"]):
+            errors.append(f"{path or 'root'}: Items {len(data)} > maxItems {schema['maxItems']}")
         items_schema = schema.get("items")
         if items_schema and isinstance(items_schema, dict):
             for idx, item in enumerate(data):
@@ -141,7 +164,7 @@ def execute_json_schema_validator_repair(
     if output_path and data is not None:
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(data, out_f, indent=indent)
+            json.dump(data, out_f, indent=indent, ensure_ascii=False)
 
     return {
         "status": "success" if not validation_errors else "validation_error",

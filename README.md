@@ -1,5 +1,9 @@
 # Data Pipeline Automation
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Portfolio Hub](https://img.shields.io/badge/Portfolio-data--pipeline--automation-0ea5e9)](https://abdelrahmanabuzed-onepice.github.io/#data-pipeline-automation)
+
 A modular Python toolkit for tabular data cleaning, cross-format serialization, schema validation, and database ingestion pipelines.
 
 ## Architecture
@@ -81,7 +85,8 @@ Execute the unit test suite using pytest:
 pytest tests/
 ```
 
-## Author
+## Author & Bilingual Summary (نبذة عربية)
 
-Abdelrahman Abouzed  
-GitHub: [abdelrahmanabuzed-onepice](https://github.com/abdelrahmanabuzed-onepice)
+Abdelrahman Abouzed — [GitHub `@abdelrahmanabuzed-onepice`](https://github.com/abdelrahmanabuzed-onepice) • [Portfolio Hub (`#data-pipeline-automation`)](https://abdelrahmanabuzed-onepice.github.io/#data-pipeline-automation) • [100 Python Automation Arsenal](https://github.com/abdelrahmanabuzed-onepice/100-python-automation-arsenal) • [Developer Velocity Suite](https://github.com/abdelrahmanabuzed-onepice/developer-velocity-suite).
+
+**بالعربية:** أدوات معالجة البيانات وتنظيف ملفات CSV/Excel العربية مع الحماية من حقن الصيغ والتحويل الآمن بين XML/YAML/JSON وتنقية السجلات (`[REDACTED-IP]`).
