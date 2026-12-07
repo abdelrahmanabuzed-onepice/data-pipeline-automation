@@ -1,5 +1,7 @@
 """JSON schema validation, malformed syntax repair, and structural formatting tool."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -7,24 +9,45 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+from data_pipeline_automation.tools._privacy import sanitize_log_text
+
+_JSONC_TOKEN_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])*'"
+    r"|//[^\r\n]*"
+    r"|/\*[\s\S]*?\*/"
+)
+_TRAILING_COMMA_OR_KEY_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r"|,\s*([\]\}])"
+    r"|([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:"
+)
+
 
 def _repair_json_string(text: str) -> str:
-    """Repair common JSON syntax flaws such as single quotes, trailing commas, and unquoted keys."""
-    # Strip line comments and block comments
-    text = re.sub(r"//.*?$", "", text, flags=re.MULTILINE)
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    """Repair comments, single-quoted strings, trailing commas, and unquoted keys without corrupting URLs inside strings."""
 
-    # Replace single quotes surrounding strings with double quotes
-    # (simplistic replacement when valid JSON string format is expected)
-    text = re.sub(r"\'([^\'\\]*(?:\\.[^\'\\]*)*)\'", r'"\1"', text)
+    def _pass_comments_and_quotes(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok.startswith('"'):
+            return tok
+        if tok.startswith("'"):
+            inner = tok[1:-1].replace('\\"', '"').replace('"', '\\"')
+            return f'"{inner}"'
+        return ""
 
-    # Remove trailing commas before closing braces or brackets
-    text = re.sub(r",\s*([\]\}])", r"\1", text)
+    cleaned = _JSONC_TOKEN_RE.sub(_pass_comments_and_quotes, text)
 
-    # Quote unquoted alphanumeric object keys: e.g. { foo: 123 } -> { "foo": 123 }
-    text = re.sub(r"([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:", r'\1"\2":', text)
+    def _pass_commas_and_keys(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return match.group(1)
+        if match.group(2) is not None and match.group(3) is not None:
+            return f'{match.group(2)}"{match.group(3)}":'
+        return match.group(0)
 
-    return text.strip()
+    cleaned = _TRAILING_COMMA_OR_KEY_RE.sub(_pass_commas_and_keys, cleaned)
+    cleaned = re.sub(r",\s*([\]\}])", r"\1", cleaned)
+    return cleaned.strip()
 
 
 def _validate_against_schema(data: Any, schema: Dict[str, Any], path: str = "") -> List[str]:
@@ -146,7 +169,7 @@ def execute_json_schema_validator_repair(
         Structured dictionary with validation status and diagnostics.
     """
     if not os.path.isfile(input_path):
-        raise FileNotFoundError(f"Input JSON file not found: {input_path}")
+        raise FileNotFoundError(sanitize_log_text(f"Input JSON file not found: {input_path}"))
 
     with open(input_path, mode="r", encoding="utf-8", errors="replace") as f:
         raw_content = f.read()
@@ -196,7 +219,7 @@ def execute_json_schema_validator_repair(
         "valid": len(validation_errors) == 0,
         "repaired": was_repaired,
         "validation_errors": validation_errors,
-        "output_path": output_path,
+        "output_path": sanitize_log_text(output_path) if output_path else None,
         "record_type": type(data).__name__,
     }
 

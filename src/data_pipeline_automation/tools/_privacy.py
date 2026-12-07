@@ -41,8 +41,8 @@ _AUTH_HEADER_RE = re.compile(
 )
 _CLI_SECRET_RE = re.compile(
     r"("
-    r"--?(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|token|password|passwd|pwd|pass|secret)\s*(?:=|\s+)\s*[\"']?"
-    r"|\b(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|token|password|passwd|pwd|pass|secret)[\"']?\s*[:=]\s*[\"']?"
+    r"--?(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|token|password|passwd|pwd|pass|secret)\s*(?:=|\s+)\s*[\"']?"
+    r"|\b(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|token|password|passwd|pwd|pass|secret)[\"']?\s*[:=]\s*[\"']?"
     r")"
     r"(?!\[REDACTED\b)([^\s'\",;]+)",
     re.IGNORECASE,
@@ -51,18 +51,21 @@ _TOKEN_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_-])("
     r"github_pat_[A-Za-z0-9_]{12,}"
     r"|gh[pousr]_[A-Za-z0-9_]{12,}"
-    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}"
+    r"|AIza[0-9A-Za-z_-]{16,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"
     r"|xox[baprs]-[A-Za-z0-9-]{12,}"
     r"|gsk_[A-Za-z0-9_-]{12,}"
     r"|pplx-[A-Za-z0-9_-]{12,}"
     r"|nvapi-[A-Za-z0-9_-]{12,}"
-    r"|hf_[A-Za-z0-9]{12,}"
+    r"|hf_[A-Za-z0-9_-]{12,}"
     r"|csk-[A-Za-z0-9_-]{12,}"
     r"|AQ\.[A-Za-z0-9_-]{16,}"
     r")"
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"']+)"
 )
 _WIN_USER_PATH_RE = re.compile(
     r"([A-Za-z]:[\\/]+Users[\\/]+)(?!Public(?:[\\/]|$)|Default(?:[\\/]|$)|All Users(?:[\\/]|$)|\[REDACTED-USER\])([^\\/:*?\"<>|\r\n]+)",
@@ -82,6 +85,8 @@ def is_local_ip(candidate: str) -> bool:
     mapped = getattr(addr, "ipv4_mapped", None)
     if mapped is not None:
         addr = mapped
+    if addr.is_unspecified:
+        return True
     return any(addr in net for net in _LOCAL_NETS)
 
 
@@ -97,6 +102,8 @@ def is_public_ip(candidate: str) -> bool:
     mapped = getattr(addr, "ipv4_mapped", None)
     if mapped is not None:
         addr = mapped
+    if addr.is_unspecified:
+        return False
     return not any(addr in net for net in _LOCAL_NETS)
 
 
@@ -151,6 +158,7 @@ def sanitize_log_text(text: str, *, redact_ips: bool = True) -> str:
     cleaned = _CLI_SECRET_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
     cleaned = _TOKEN_PREFIX_RE.sub("[REDACTED-SECRET]", cleaned)
     cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
     if not redact_ips:
         return cleaned
 

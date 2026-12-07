@@ -498,6 +498,60 @@ def test_privacy_kv_prose_json_schema_formats_and_sqlite_duplicate_columns(tmp_p
     assert loaded["rows_inserted"] == 1
 
 
+def test_privacy_linux_home_unspecified_json_repair_urls_xml_tag_sanitization_and_csv_paths(tmp_path):
+    import pytest
+    from data_pipeline_automation.tools._privacy import is_local_ip, is_public_ip, sanitize_log_text
 
+    assert is_local_ip("0.0.0.0") is True
+    assert is_local_ip("::") is True
+    assert is_public_ip("0.0.0.0") is False
+    assert is_public_ip("::") is False
+
+    cleaned = sanitize_log_text(
+        "bind=http://0.0.0.0:8080/ok path=/home/abdelrahman/pipe.csv "
+        "refresh_token=rt_8899 secret_key=sk_1122 sk-proj-short123456 AIza1234567890abcdef 203.0.113.5"
+    )
+    assert cleaned == sanitize_log_text(cleaned)
+    assert "http://0.0.0.0:8080/ok" in cleaned
+    assert "/home/[REDACTED-USER]/pipe.csv" in cleaned
+    assert "abdelrahman" not in cleaned
+    assert "203.0.113.5" not in cleaned
+    for leaked in ("rt_8899", "sk_1122", "sk-proj-short123456", "AIza1234567890abcdef"):
+        assert leaked not in cleaned
+
+    # String-aware JSON repair preserves URLs with '//' and '/* ... */' globs inside quotes
+    malformed = tmp_path / "url_jsonc.json"
+    malformed.write_text(
+        '{\n'
+        '  // header comment\n'
+        '  url: "https://example.com/v1//items",\n'
+        '  glob: \'keep /* intact */\',\n'
+        '  nested: { count: 2, },\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    repaired_out = tmp_path / "repaired.json"
+    rep_res = execute_json_schema_validator_repair(input_path=str(malformed), repair=True, output_path=str(repaired_out))
+    assert rep_res["valid"] is True
+    assert rep_res["repaired"] is True
+    rep_data = json.loads(repaired_out.read_text(encoding="utf-8"))
+    assert rep_data["url"] == "https://example.com/v1//items"
+    assert rep_data["glob"] == "keep /* intact */"
+    assert rep_data["nested"]["count"] == 2
+
+    # JSON -> XML sanitizes tag names containing spaces/punctuation cleanly
+    src_json = tmp_path / "spaced_keys.json"
+    src_json.write_text(json.dumps({"lead info": {"full name": "عبدالرحمن", "1st_code": "A1"}}, ensure_ascii=False), encoding="utf-8")
+    out_xml = tmp_path / "spaced_keys.xml"
+    conv_res = execute_xml_yaml_json_converter(input_path=str(src_json), output_path=str(out_xml), output_format="xml")
+    assert conv_res["status"] == "success"
+    xml_body = out_xml.read_text(encoding="utf-8")
+    assert "<lead_info>" in xml_body
+    assert "<full_name>عبدالرحمن</full_name>" in xml_body
+    assert "<item_1st_code>A1</item_1st_code>" in xml_body
+
+    # CSV deduper sanitizes missing profile path in FileNotFoundError
+    with pytest.raises(FileNotFoundError, match=r"\[REDACTED-USER\]"):
+        execute_csv_excel_deduper_transformer(input_path="C:/Users/abdelrahman/missing_leads.csv")
 
 

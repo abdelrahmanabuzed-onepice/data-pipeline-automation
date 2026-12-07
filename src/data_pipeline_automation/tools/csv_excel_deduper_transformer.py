@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
-from data_pipeline_automation.tools._privacy import csv_safe_cell
+from data_pipeline_automation.tools._privacy import csv_safe_cell, sanitize_log_text
 
 
 def _detect_delimiter(sample: str) -> str:
@@ -30,7 +30,7 @@ def execute_csv_excel_deduper_transformer(
 ) -> Dict[str, Any]:
     """Execute deduplication, whitespace trimming, and Excel-safe CSV transformations."""
     if not os.path.isfile(input_path):
-        raise FileNotFoundError(f"Input file not found: {input_path}")
+        raise FileNotFoundError(sanitize_log_text(f"Input file not found: {input_path}"))
 
     with open(input_path, mode="r", encoding="utf-8-sig", errors="replace") as f:
         sample = f.read(4096)
@@ -73,7 +73,7 @@ def execute_csv_excel_deduper_transformer(
     duplicates_removed = initial_count - len(cleaned_rows)
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         out_encoding = "utf-8-sig" if excel_bom else "utf-8"
         export_rows = (
             [{k: csv_safe_cell(v) for k, v in r.items()} for r in cleaned_rows]
@@ -87,8 +87,8 @@ def execute_csv_excel_deduper_transformer(
 
     return {
         "status": "success",
-        "input_path": input_path,
-        "output_path": output_path,
+        "input_path": sanitize_log_text(input_path),
+        "output_path": sanitize_log_text(output_path) if output_path else None,
         "delimiter_detected": delimiter,
         "initial_rows": initial_count,
         "final_rows": len(cleaned_rows),

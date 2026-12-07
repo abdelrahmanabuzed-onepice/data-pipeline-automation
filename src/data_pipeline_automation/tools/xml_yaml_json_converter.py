@@ -10,6 +10,8 @@ import sys
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Union
 
+from data_pipeline_automation.tools._privacy import sanitize_log_text
+
 _XML_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 
@@ -197,9 +199,17 @@ def _elem_to_dict(elem: ET.Element) -> Any:
     return d
 
 
+def _safe_xml_tag(tag: Any) -> str:
+    """Normalize arbitrary keys into valid XML element names."""
+    clean = re.sub(r"[^A-Za-z0-9_.-]", "_", str(tag or "").strip())
+    if not clean or clean[0].isdigit() or clean[0] in ".-" or clean.lower().startswith("xml"):
+        return f"item_{clean or 'node'}"
+    return clean
+
+
 def _dict_to_elem(tag: str, d: Any) -> ET.Element:
     """Convert native dict representation to XML Element."""
-    elem = ET.Element(tag)
+    elem = ET.Element(_safe_xml_tag(tag))
     if isinstance(d, dict):
         for k, v in d.items():
             if k == "@attributes" and isinstance(v, dict):
@@ -233,7 +243,7 @@ def execute_xml_yaml_json_converter(
         Structured result dictionary.
     """
     if not os.path.isfile(input_path):
-        raise FileNotFoundError(f"Input file not found: {input_path}")
+        raise FileNotFoundError(sanitize_log_text(f"Input file not found: {input_path}"))
 
     # Determine input format
     in_ext = os.path.splitext(input_path)[1].lower().lstrip(".")
@@ -290,8 +300,8 @@ def execute_xml_yaml_json_converter(
         "status": "success",
         "input_format": input_fmt,
         "output_format": output_format,
-        "input_path": input_path,
-        "output_path": output_path,
+        "input_path": sanitize_log_text(input_path),
+        "output_path": sanitize_log_text(output_path),
         "record_type": type(data).__name__,
     }
 
