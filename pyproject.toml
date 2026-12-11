@@ -19,6 +19,7 @@ classifiers = [
 ]
 dependencies = [
     "PyYAML>=6.0",
+    "defusedxml>=0.7.1",
 ]
 
 [project.scripts]

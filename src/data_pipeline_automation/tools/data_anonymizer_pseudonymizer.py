@@ -6,19 +6,35 @@ import argparse
 import csv
 import hashlib
 import hmac
+import io
 import json
 import os
 import sys
 from typing import Any, Dict, List, Optional
 
-from data_pipeline_automation.tools._privacy import csv_safe_cell, sanitize_log_text
+from data_pipeline_automation.tools._privacy import (
+    atomic_write_text,
+    csv_safe_cell,
+    open_safe_input_text,
+    read_safe_input_bytes,
+    sanitize_log_text,
+    validate_safe_input_path,
+    validate_safe_output_path,
+)
+
+
+_ALLOWED_METHODS = frozenset({"hash", "hmac", "mask", "redact"})
 
 
 def _anonymize_val(val: str, method: str, salt: str) -> str:
     """Apply masking, HMAC/SHA hashing, or redaction to a sensitive string value."""
-    if not val:
+    if method not in _ALLOWED_METHODS:
+        raise ValueError(f"Unsupported anonymization method: {method!r}. Expected one of {sorted(_ALLOWED_METHODS)}.")
+    if val is None or val == "":
         return ""
     val_str = str(val).strip()
+    if not val_str:
+        return ""
 
     if method == "hmac":
         return hmac.new(salt.encode("utf-8"), val_str.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
@@ -58,15 +74,21 @@ def execute_data_anonymizer_pseudonymizer(
     excel_bom: bool = False,
 ) -> Dict[str, Any]:
     """Sanitize sensitive fields within CSV or JSON records."""
-    if not os.path.isfile(input_path):
-        raise FileNotFoundError(f"Input file not found: {sanitize_log_text(input_path)}")
+    if method not in _ALLOWED_METHODS:
+        raise ValueError(f"Unsupported anonymization method: {method!r}. Expected one of {sorted(_ALLOWED_METHODS)}.")
+    if not isinstance(salt, str):
+        raise ValueError("salt must be a string.")
+    if not isinstance(fields, (list, tuple)) or any(not isinstance(f, str) or not f.strip() for f in fields):
+        raise ValueError("fields must be a list of non-empty field name strings.")
+    validate_safe_input_path(input_path, field_name="input_path")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
 
     field_set = {f.strip() for f in fields}
     rows_processed = 0
 
-    if input_path.endswith(".json"):
-        with open(input_path, mode="r", encoding="utf-8-sig") as f:
-            data = json.load(f)
+    if input_path.lower().endswith(".json"):
+        data = json.loads(read_safe_input_bytes(input_path, field_name="input_path").decode("utf-8-sig"))
 
         def sanitize_item(obj: Any) -> Any:
             nonlocal rows_processed
@@ -85,14 +107,19 @@ def execute_data_anonymizer_pseudonymizer(
 
         sanitized_data = sanitize_item(data)
         if output_path:
-            os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-            with open(output_path, mode="w", encoding="utf-8") as out_f:
-                json.dump(sanitized_data, out_f, indent=2, ensure_ascii=False)
+            atomic_write_text(
+                output_path,
+                json.dumps(sanitized_data, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+                newline="",
+            )
 
     else:
-        with open(input_path, mode="r", encoding="utf-8-sig", errors="replace", newline="") as f:
+        with open_safe_input_text(input_path, field_name="input_path", encoding="utf-8-sig", errors="replace", newline="") as f:
             reader = csv.DictReader(f)
             fieldnames = list(reader.fieldnames or [])
+            if not fieldnames:
+                raise ValueError("Empty CSV file")
             sanitized_rows = []
             for row in reader:
                 rows_processed += 1
@@ -104,12 +131,12 @@ def execute_data_anonymizer_pseudonymizer(
                 sanitized_rows.append(safe_row)
 
         if output_path:
-            os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
             out_enc = "utf-8-sig" if excel_bom else "utf-8"
-            with open(output_path, mode="w", encoding=out_enc, newline="") as out_f:
-                writer = csv.DictWriter(out_f, fieldnames=fieldnames)
-                writer.writeheader()
-                writer.writerows(sanitized_rows)
+            buf = io.StringIO()
+            writer = csv.DictWriter(buf, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(sanitized_rows)
+            atomic_write_text(output_path, buf.getvalue(), encoding=out_enc, newline="")
 
     return {
         "status": "success",
@@ -157,7 +184,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Sanitized {res['records_processed']} records across fields: {', '.join(res['fields_sanitized'])}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(sanitize_log_text(f"Error: {exc}\n"))
         return 1
 
 

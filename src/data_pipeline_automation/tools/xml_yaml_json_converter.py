@@ -4,30 +4,42 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Union
 
-from data_pipeline_automation.tools._privacy import sanitize_log_text
+from data_pipeline_automation.tools._privacy import (
+    atomic_write_text,
+    has_control_chars,
+    read_safe_input_text,
+    sanitize_log_text,
+    validate_safe_input_path,
+    validate_safe_output_path,
+)
 
-_XML_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XML_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST|NOTATION)\b", re.IGNORECASE)
 
 
 def _safe_parse_xml(xml_text: str) -> ET.Element:
     """Parse XML safely while blocking external DTD/ENTITY declarations (XXE defense)."""
-    if _XML_DTD_RE.search(xml_text):
+    if "\x00" in (xml_text or ""):
+        raise ValueError("Malformed XML payload: NUL byte rejected.")
+    cleaned = (xml_text or "").lstrip("\ufeff").strip()
+    if _XML_DTD_RE.search(cleaned):
         raise ValueError("XML DTD/ENTITY declarations are rejected to prevent XXE/entity expansion.")
     try:
         import defusedxml.ElementTree as DET  # type: ignore
-        return DET.fromstring(xml_text)
+        return DET.fromstring(cleaned)
     except ImportError:
-        return ET.fromstring(xml_text)
+        return ET.fromstring(cleaned)
 
 
 def _parse_simple_yaml(text: str) -> Any:
     """Lightweight native YAML parser for basic nested key-value pairs, lists, and primitives."""
+    text = (text or "").lstrip("\ufeff")
     try:
         import yaml
         return yaml.safe_load(text)
@@ -76,6 +88,8 @@ def _parse_simple_yaml(text: str) -> Any:
                     parts = line.strip().split(":", 1)
                     current_key = parts[0].strip()
                     val = parts[1].strip()
+                    if val and not (val.startswith(('"', "'")) and val.endswith(('"', "'"))):
+                        val = re.sub(r"\s+#.*$", "", val).strip()
                     if val:
                         obj[current_key] = _cast_primitive(val)
                         current_key = None
@@ -121,7 +135,9 @@ def _cast_primitive(val: str) -> Any:
     except ValueError:
         pass
     try:
-        return float(val)
+        fval = float(val)
+        if math.isfinite(fval):
+            return fval
     except ValueError:
         pass
     return val
@@ -163,11 +179,35 @@ def _format_yaml_val(val: Any) -> str:
         return "null"
     if isinstance(val, bool):
         return "true" if val else "false"
-    if isinstance(val, (int, float)):
+    if isinstance(val, int):
         return str(val)
+    if isinstance(val, float):
+        return str(val) if math.isfinite(val) else f'"{val}"'
     s = str(val)
-    if any(c in s for c in ":#[]{},"):
-        return f'"{s}"'
+    if (
+        not s
+        or s != s.strip()
+        or s.lower() in ("true", "false", "null", "~", "yes", "no", "on", "off", "y", "n", "nan", "inf", "-inf", "+inf")
+        or any(c in s for c in ':#[]{},"\n\r\t')
+        or s[0] in "-?!+"
+        or (len(s) > 1 and s.startswith("0") and s.isdigit())
+    ):
+        escaped = (
+            s.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("\t", "\\t")
+        )
+        return f'"{escaped}"'
+    return s
+
+
+def _xml_local_name(tag: Any) -> str:
+    """Strip Clark-notation XML namespace URI prefixes while preserving local names."""
+    s = str(tag or "").strip()
+    if s.startswith("{") and "}" in s:
+        return s.rsplit("}", 1)[1]
     return s
 
 
@@ -175,19 +215,20 @@ def _elem_to_dict(elem: ET.Element) -> Any:
     """Convert XML ElementTree element to native dict representation."""
     d: Dict[str, Any] = {}
     if elem.attrib:
-        d["@attributes"] = elem.attrib
+        d["@attributes"] = {_xml_local_name(k): v for k, v in elem.attrib.items()}
 
     children = list(elem)
     if children:
         child_dict: Dict[str, Any] = {}
         for child in children:
             child_val = _elem_to_dict(child)
-            if child.tag in child_dict:
-                if not isinstance(child_dict[child.tag], list):
-                    child_dict[child.tag] = [child_dict[child.tag]]
-                child_dict[child.tag].append(child_val)
+            child_key = _xml_local_name(child.tag)
+            if child_key in child_dict:
+                if not isinstance(child_dict[child_key], list):
+                    child_dict[child_key] = [child_dict[child_key]]
+                child_dict[child_key].append(child_val)
             else:
-                child_dict[child.tag] = child_val
+                child_dict[child_key] = child_val
         d.update(child_dict)
     elif elem.text and elem.text.strip():
         text = elem.text.strip()
@@ -214,7 +255,7 @@ def _dict_to_elem(tag: str, d: Any) -> ET.Element:
         for k, v in d.items():
             if k == "@attributes" and isinstance(v, dict):
                 for attr_k, attr_v in v.items():
-                    elem.set(attr_k, str(attr_v))
+                    elem.set(_safe_xml_tag(attr_k), str(attr_v))
             elif k == "#text":
                 elem.text = str(v)
             elif isinstance(v, list):
@@ -242,8 +283,10 @@ def execute_xml_yaml_json_converter(
     Returns:
         Structured result dictionary.
     """
-    if not os.path.isfile(input_path):
-        raise FileNotFoundError(sanitize_log_text(f"Input file not found: {input_path}"))
+    validate_safe_input_path(input_path, field_name="input_path")
+    validate_safe_output_path(output_path, field_name="output_path")
+    if output_format is not None and (not isinstance(output_format, str) or has_control_chars(output_format)):
+        raise ValueError("Invalid output_format.")
 
     # Determine input format
     in_ext = os.path.splitext(input_path)[1].lower().lstrip(".")
@@ -267,8 +310,7 @@ def execute_xml_yaml_json_converter(
     if output_format not in ("json", "yaml", "xml"):
         raise ValueError(f"Unsupported output_format: {output_format}")
 
-    with open(input_path, mode="r", encoding="utf-8", errors="replace") as f:
-        content = f.read()
+    content = read_safe_input_text(input_path, field_name="input_path", encoding="utf-8-sig", errors="replace")
 
     # Parse input into Python object
     data: Any = None
@@ -278,23 +320,23 @@ def execute_xml_yaml_json_converter(
         data = _parse_simple_yaml(content)
     elif input_fmt == "xml":
         root = _safe_parse_xml(content)
-        data = {root.tag: _elem_to_dict(root)}
+        data = {_xml_local_name(root.tag): _elem_to_dict(root)}
 
     # Serialize output
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-    with open(output_path, mode="w", encoding="utf-8") as out_f:
-        if output_format == "json":
-            json.dump(data, out_f, indent=2, ensure_ascii=False)
-        elif output_format == "yaml":
-            out_f.write(_dump_simple_yaml(data))
-        elif output_format == "xml":
-            if isinstance(data, dict) and len(data) == 1:
-                root_tag = list(data.keys())[0]
-                root_elem = _dict_to_elem(root_tag, data[root_tag])
-            else:
-                root_elem = _dict_to_elem("root", data)
-            ET.indent(root_elem, space="  ")
-            out_f.write(ET.tostring(root_elem, encoding="unicode"))
+    serialized = ""
+    if output_format == "json":
+        serialized = json.dumps(data, indent=2, ensure_ascii=False)
+    elif output_format == "yaml":
+        serialized = _dump_simple_yaml(data)
+    elif output_format == "xml":
+        if isinstance(data, dict) and len(data) == 1:
+            root_tag = list(data.keys())[0]
+            root_elem = _dict_to_elem(root_tag, data[root_tag])
+        else:
+            root_elem = _dict_to_elem("root", data)
+        ET.indent(root_elem, space="  ")
+        serialized = ET.tostring(root_elem, encoding="unicode")
+    atomic_write_text(output_path, serialized, encoding="utf-8")
 
     return {
         "status": "success",
@@ -335,7 +377,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Successfully converted {res['input_format'].upper()} -> {res['output_format'].upper()}: {res['output_path']}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(sanitize_log_text(f"Error: {exc}\n"))
         return 1
 
 

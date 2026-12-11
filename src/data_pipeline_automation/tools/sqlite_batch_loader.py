@@ -5,13 +5,32 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import sqlite3
 import sys
 import time
 from typing import Any, Dict, List, Optional
 
-from data_pipeline_automation.tools._privacy import sanitize_log_text
+from data_pipeline_automation.tools._privacy import (
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    open_safe_input_text,
+    read_safe_input_bytes,
+    sanitize_log_text,
+    validate_safe_input_path,
+)
+
+
+def _is_reparse_or_symlink(path: str) -> bool:
+    return has_symlink_or_reparse_ancestor(path)
+
+
+def _serialize_cell(value: Any) -> Any:
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return value
 
 
 def _infer_sql_type(values: List[str]) -> str:
@@ -20,8 +39,13 @@ def _infer_sql_type(values: List[str]) -> str:
     if not non_empty:
         return "TEXT"
 
-    # Preserve zero-padded phone numbers, PINs, or ZIP codes as TEXT
-    if any(len(v) > 1 and v.startswith("0") and v.isdigit() for v in non_empty):
+    # Preserve E.164 '+' phone numbers, zero-padded IDs, PINs, or ZIP codes as TEXT
+    if any(
+        v.startswith("+")
+        or (len(v) > 1 and v.startswith("0") and v.isdigit())
+        or (len(v) > 2 and v.startswith("-0") and v[1:].isdigit())
+        for v in non_empty
+    ):
         return "TEXT"
 
     is_int = True
@@ -37,7 +61,10 @@ def _infer_sql_type(values: List[str]) -> str:
     is_float = True
     for v in non_empty:
         try:
-            float(v)
+            fval = float(v)
+            if not math.isfinite(fval):
+                is_float = False
+                break
         except ValueError:
             is_float = False
             break
@@ -68,30 +95,38 @@ def execute_sqlite_batch_loader(
     Returns:
         Structured dictionary reporting load statistics.
     """
-    if batch_size < 1:
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("batch_size must be at least 1.")
-    if not os.path.isfile(input_path):
-        raise FileNotFoundError(f"Input file not found: {sanitize_log_text(input_path)}")
+    if not isinstance(table_name, str) or not table_name.strip() or has_control_chars(table_name):
+        raise ValueError("table_name must be a non-empty string without control characters.")
+    if db_path != ":memory:":
+        if not isinstance(db_path, str) or not db_path.strip() or has_control_chars(db_path):
+            raise ValueError("db_path must be a non-empty string without control characters.")
+        if _is_reparse_or_symlink(db_path):
+            raise ValueError(f"Refusing symlink/reparse database path: {sanitize_log_text(db_path)}")
+    validate_safe_input_path(input_path, field_name="input_path")
 
     start_time = time.perf_counter()
     rows_to_insert: List[List[Any]] = []
     columns: List[str] = []
 
-    # Read data from file with UTF-8-SIG BOM tolerance for Windows/Arabic CSVs
-    if input_path.endswith(".json"):
-        with open(input_path, mode="r", encoding="utf-8-sig") as jf:
-            raw_data = json.load(jf)
-            if isinstance(raw_data, list) and raw_data and isinstance(raw_data[0], dict):
-                columns = list(raw_data[0].keys())
-                for item in raw_data:
-                    rows_to_insert.append([item.get(c) for c in columns])
-            elif isinstance(raw_data, dict):
-                columns = list(raw_data.keys())
-                rows_to_insert.append(list(raw_data.values()))
-            else:
-                raise ValueError("JSON file must contain an array of objects or an object")
+    # Read data from file with UTF-8-SIG BOM tolerance for Windows/Arabic CSVs and JSON
+    if input_path.lower().endswith(".json"):
+        raw_data = json.loads(read_safe_input_bytes(input_path, field_name="input_path").decode("utf-8-sig"))
+        if isinstance(raw_data, list) and raw_data and isinstance(raw_data[0], dict):
+            for item in raw_data:
+                if not isinstance(item, dict):
+                    raise ValueError("JSON array elements must all be JSON objects")
+            columns = list(dict.fromkeys(k for item in raw_data for k in item.keys()))
+            for item in raw_data:
+                rows_to_insert.append([_serialize_cell(item.get(c)) for c in columns])
+        elif isinstance(raw_data, dict):
+            columns = list(raw_data.keys())
+            rows_to_insert.append([_serialize_cell(v) for v in raw_data.values()])
+        else:
+            raise ValueError("JSON file must contain an array of objects or an object")
     else:
-        with open(input_path, mode="r", encoding="utf-8-sig", errors="replace", newline="") as f:
+        with open_safe_input_text(input_path, field_name="input_path", encoding="utf-8-sig", errors="replace", newline="") as f:
             reader = csv.reader(f)
             header = next(reader, None)
             if not header:
@@ -124,11 +159,14 @@ def execute_sqlite_batch_loader(
     sample_size = min(len(rows_to_insert), 100)
     col_defs = []
     for idx, col in enumerate(safe_columns):
-        sample_vals = [str(r[idx]) for r in rows_to_insert[:sample_size] if idx < len(r)]
+        sample_vals = [str(r[idx]) for r in rows_to_insert[:sample_size] if idx < len(r) and r[idx] is not None]
         col_type = _infer_sql_type(sample_vals)
         col_defs.append(f'"{col}" {col_type}')
 
-    os.makedirs(os.path.dirname(os.path.abspath(db_path)) or ".", exist_ok=True)
+    if db_path != ":memory:":
+        os.makedirs(os.path.dirname(os.path.abspath(db_path)) or ".", exist_ok=True)
+        if _is_reparse_or_symlink(db_path):
+            raise ValueError(f"Refusing symlink/reparse database path: {sanitize_log_text(db_path)}")
     conn = sqlite3.connect(db_path, timeout=30.0)
     cursor = conn.cursor()
 
@@ -198,7 +236,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Loaded {res['rows_inserted']} rows into table '{res['table']}' in {res['duration_seconds']}s")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(sanitize_log_text(f"Error: {exc}\n"))
         return 1
 
 

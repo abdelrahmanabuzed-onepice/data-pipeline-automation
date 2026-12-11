@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import os
 import re
 import sys
 from typing import Any, Dict, List, Optional
 
-from data_pipeline_automation.tools._privacy import csv_safe_cell, sanitize_log_text
+from data_pipeline_automation.tools._privacy import (
+    atomic_write_text,
+    csv_safe_cell,
+    has_control_chars,
+    open_safe_input_text,
+    sanitize_log_text,
+    validate_safe_input_path,
+    validate_safe_output_path,
+)
 
 # Standard web server log formats
 LOG_PATTERNS = {
@@ -49,11 +58,19 @@ def execute_log_regex_slicer(
     Returns:
         Structured summary with parsed record metrics.
     """
-    if not os.path.isfile(log_path):
-        raise FileNotFoundError(f"Log file not found: {log_path}")
+    if max_lines is not None and (isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < 1):
+        raise ValueError("max_lines must be a positive integer.")
+    validate_safe_input_path(log_path, field_name="log_path")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
+    if not custom_regex and (not isinstance(format_type, str) or has_control_chars(format_type)):
+        raise ValueError("format_type must be a valid string.")
 
     if custom_regex:
-        pattern = re.compile(custom_regex)
+        try:
+            pattern = re.compile(custom_regex)
+        except re.error as exc:
+            raise ValueError(f"Invalid custom_regex pattern: {exc}") from exc
     else:
         pattern = LOG_PATTERNS.get(format_type.lower())
         if not pattern:
@@ -63,7 +80,7 @@ def execute_log_regex_slicer(
     failed_lines_count = 0
     total_lines = 0
 
-    with open(log_path, mode="r", encoding="utf-8", errors="replace") as f:
+    with open_safe_input_text(log_path, field_name="log_path", encoding="utf-8-sig", errors="replace") as f:
         for line in f:
             line_str = line.strip()
             if not line_str:
@@ -83,22 +100,22 @@ def execute_log_regex_slicer(
             if max_lines and total_lines >= max_lines:
                 break
 
-    if output_path and parsed_records:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        if output_path.endswith(".csv"):
-            keys = list(parsed_records[0].keys())
+    if output_path:
+        if output_path.lower().endswith(".csv"):
+            keys = list(parsed_records[0].keys()) if parsed_records else list(pattern.groupindex.keys())
             safe_rows = [{k: csv_safe_cell(r.get(k)) for k in keys} for r in parsed_records]
-            with open(output_path, mode="w", encoding="utf-8", newline="") as out_f:
-                writer = csv.DictWriter(out_f, fieldnames=keys)
+            buf = io.StringIO()
+            if keys:
+                writer = csv.DictWriter(buf, fieldnames=keys)
                 writer.writeheader()
                 writer.writerows(safe_rows)
+            atomic_write_text(output_path, buf.getvalue(), encoding="utf-8", newline="")
         else:
-            with open(output_path, mode="w", encoding="utf-8") as out_f:
-                json.dump(parsed_records, out_f, indent=2)
+            atomic_write_text(output_path, json.dumps(parsed_records, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return {
         "status": "success",
-        "log_path": log_path,
+        "log_path": sanitize_log_text(log_path),
         "format_type": format_type if not custom_regex else "custom",
         "total_lines": total_lines,
         "parsed_count": len(parsed_records),
@@ -142,7 +159,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Parsed {res['parsed_count']}/{res['total_lines']} lines ({res['success_rate_percent']}% success)")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(sanitize_log_text(f"Error: {exc}\n"))
         return 1
 
 

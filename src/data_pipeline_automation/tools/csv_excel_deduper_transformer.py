@@ -4,11 +4,20 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import os
 import sys
 from typing import Any, Dict, List, Optional
 
-from data_pipeline_automation.tools._privacy import csv_safe_cell, sanitize_log_text
+from data_pipeline_automation.tools._privacy import (
+    atomic_write_text,
+    csv_safe_cell,
+    is_symlink_or_reparse,
+    open_safe_input_text,
+    sanitize_log_text,
+    validate_safe_input_path,
+    validate_safe_output_path,
+)
 
 
 def _detect_delimiter(sample: str) -> str:
@@ -29,16 +38,28 @@ def execute_csv_excel_deduper_transformer(
     excel_bom: bool = False,
 ) -> Dict[str, Any]:
     """Execute deduplication, whitespace trimming, and Excel-safe CSV transformations."""
-    if not os.path.isfile(input_path):
-        raise FileNotFoundError(sanitize_log_text(f"Input file not found: {input_path}"))
+    if case_transform is not None and case_transform not in {"lower", "upper", "title"}:
+        raise ValueError(f"Unsupported case_transform: {case_transform!r}. Expected 'lower', 'upper', or 'title'.")
+    if dedupe_columns is not None and (
+        isinstance(dedupe_columns, (str, bytes)) or not isinstance(dedupe_columns, (list, tuple, set))
+    ):
+        raise ValueError("dedupe_columns must be a sequence of column name strings.")
+    validate_safe_input_path(input_path, field_name="input_path")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
 
-    with open(input_path, mode="r", encoding="utf-8-sig", errors="replace") as f:
+    with open_safe_input_text(input_path, field_name="input_path", encoding="utf-8-sig", errors="replace") as f:
         sample = f.read(4096)
         f.seek(0)
         delimiter = _detect_delimiter(sample)
         reader = csv.DictReader(f, delimiter=delimiter)
         fieldnames = [name for name in (reader.fieldnames or []) if name is not None]
         rows = list(reader)
+
+    if dedupe_columns and fieldnames:
+        missing_cols = [c for c in dedupe_columns if c not in fieldnames]
+        if missing_cols:
+            raise ValueError(f"Unknown dedupe_columns not found in header: {missing_cols}")
 
     initial_count = len(rows)
     seen_keys = set()
@@ -73,17 +94,19 @@ def execute_csv_excel_deduper_transformer(
     duplicates_removed = initial_count - len(cleaned_rows)
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
+        if is_symlink_or_reparse(output_path):
+            raise ValueError(sanitize_log_text(f"Refusing symlink/reparse output path: {output_path}"))
         out_encoding = "utf-8-sig" if excel_bom else "utf-8"
         export_rows = (
             [{k: csv_safe_cell(v) for k, v in r.items()} for r in cleaned_rows]
             if sanitize_formulas
             else cleaned_rows
         )
-        with open(output_path, mode="w", encoding=out_encoding, newline="") as out_f:
-            writer = csv.DictWriter(out_f, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(export_rows)
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(export_rows)
+        atomic_write_text(output_path, buf.getvalue(), encoding=out_encoding, newline="")
 
     return {
         "status": "success",
@@ -155,7 +178,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(sanitize_log_text(f"Error: {exc}\n"))
         return 1
 
 

@@ -7,23 +7,35 @@ import os
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from data_pipeline_automation.tools._privacy import (
+    atomic_write_text,
+    has_control_chars,
+    open_safe_input_text,
+    read_safe_input_bytes,
+    sanitize_log_text,
+    validate_safe_input_path,
+    validate_safe_output_path,
+)
+
 
 def _load_records(path: str) -> Tuple[List[str], List[Dict[str, Any]]]:
     """Load dataset records from CSV or JSON file."""
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"File not found: {path}")
+    validate_safe_input_path(path, field_name="input_path")
 
-    if path.endswith(".json"):
-        with open(path, mode="r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, list) and data and isinstance(data[0], dict):
-                cols = list(data[0].keys())
-                return cols, data
-            elif isinstance(data, dict):
-                return list(data.keys()), [data]
-            return [], []
+    if path.lower().endswith(".json"):
+        data = json.loads(read_safe_input_bytes(path, field_name="input_path").decode("utf-8-sig"))
+        if isinstance(data, list):
+            if not data:
+                return [], []
+            if not all(isinstance(item, dict) for item in data):
+                raise ValueError("JSON array elements must all be JSON objects")
+            cols = list(dict.fromkeys(k for item in data for k in item.keys()))
+            return cols, data
+        elif isinstance(data, dict):
+            return list(data.keys()), [data]
+        return [], []
     else:
-        with open(path, mode="r", encoding="utf-8", errors="replace") as f:
+        with open_safe_input_text(path, field_name="input_path", encoding="utf-8-sig", errors="replace", newline="") as f:
             reader = csv.DictReader(f)
             cols = reader.fieldnames or []
             return list(cols), list(reader)
@@ -46,6 +58,10 @@ def execute_dataset_diff_engine(
     Returns:
         Structured diff summary including row and column level delta counts.
     """
+    if key_column is not None and (not isinstance(key_column, str) or has_control_chars(key_column)):
+        raise ValueError("Invalid key_column.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
     cols_a, records_a = _load_records(file_a)
     cols_b, records_b = _load_records(file_b)
 
@@ -93,8 +109,8 @@ def execute_dataset_diff_engine(
                 unchanged_count += 1
     else:
         # Comparison by row content hashing/stringification
-        set_a = [json.dumps(r, sort_keys=True) for r in records_a]
-        set_b = [json.dumps(r, sort_keys=True) for r in records_b]
+        set_a = [json.dumps(r, sort_keys=True, ensure_ascii=False) for r in records_a]
+        set_b = [json.dumps(r, sort_keys=True, ensure_ascii=False) for r in records_b]
 
         counter_a: Dict[str, int] = {}
         for item in set_a:
@@ -120,8 +136,8 @@ def execute_dataset_diff_engine(
 
     result = {
         "status": "success",
-        "baseline_file": file_a,
-        "updated_file": file_b,
+        "baseline_file": sanitize_log_text(file_a),
+        "updated_file": sanitize_log_text(file_b),
         "key_column": key_column,
         "baseline_rows": len(records_a),
         "updated_rows": len(records_b),
@@ -137,9 +153,7 @@ def execute_dataset_diff_engine(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -170,7 +184,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Diff summary: +{res['added_rows_count']} added, -{res['removed_rows_count']} removed, ~{res['modified_rows_count']} modified, ={res['unchanged_rows_count']} unchanged")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(sanitize_log_text(f"Error: {exc}\n"))
         return 1
 
 

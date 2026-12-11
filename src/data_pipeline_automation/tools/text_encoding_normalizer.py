@@ -5,19 +5,32 @@ import os
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+from data_pipeline_automation.tools._privacy import (
+    atomic_write_bytes,
+    has_control_chars,
+    read_safe_input_bytes,
+    sanitize_log_text,
+    validate_safe_output_path,
+)
+
 ENCODING_CANDIDATES = [
     "utf-8-sig",
     "utf-8",
+    "windows-1256",
     "windows-1252",
     "iso-8859-1",
-    "windows-1256",
     "utf-16",
     "latin-1",
 ]
 
 
+def _count_arabic_letters(text: str) -> int:
+    """Count genuine Arabic codepoints produced when decoding candidate legacy encodings."""
+    return sum(1 for ch in text if ("\u0621" <= ch <= "\u064a") or ("\u0660" <= ch <= "\u0669"))
+
+
 def _detect_encoding(raw_bytes: bytes) -> Tuple[str, float]:
-    """Identify the most probable encoding from raw binary buffer."""
+    """Identify the most probable encoding from raw binary buffer, prioritizing UTF-8 and Arabic CP1256."""
     # Check for explicit byte order marks
     if raw_bytes.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig", 1.0
@@ -31,8 +44,22 @@ def _detect_encoding(raw_bytes: bytes) -> Tuple[str, float]:
     except UnicodeDecodeError:
         pass
 
+    # Detect Arabic Windows-1256 before Western Windows-1252/ISO-8859-1 swallows high bytes as mojibake
+    if any(b >= 0x80 for b in raw_bytes):
+        try:
+            cp1256_text = raw_bytes.decode("windows-1256")
+            cp1252_ok = True
+            try:
+                raw_bytes.decode("windows-1252")
+            except UnicodeDecodeError:
+                cp1252_ok = False
+            if _count_arabic_letters(cp1256_text) >= 2 or not cp1252_ok:
+                return "windows-1256", 0.9
+        except UnicodeDecodeError:
+            pass
+
     # Test remaining candidates
-    for enc in ENCODING_CANDIDATES:
+    for enc in ("windows-1252", "iso-8859-1", "utf-16", "latin-1"):
         try:
             raw_bytes.decode(enc)
             return enc, 0.8
@@ -59,11 +86,11 @@ def execute_text_encoding_normalizer(
     Returns:
         Structured dictionary reporting detected encoding and byte counts.
     """
-    if not os.path.isfile(input_path):
-        raise FileNotFoundError(f"Input file not found: {input_path}")
-
-    with open(input_path, mode="rb") as f:
-        raw_bytes = f.read()
+    if not isinstance(target_encoding, str) or not target_encoding.strip() or has_control_chars(target_encoding):
+        raise ValueError("Invalid target_encoding.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
+    raw_bytes = read_safe_input_bytes(input_path, field_name="input_path")
 
     detected_enc, confidence = _detect_encoding(raw_bytes)
     decoded_text = raw_bytes.decode(detected_enc, errors="replace")
@@ -74,14 +101,12 @@ def execute_text_encoding_normalizer(
     encoded_output = decoded_text.encode(target_encoding)
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="wb") as out_f:
-            out_f.write(encoded_output)
+        atomic_write_bytes(output_path, encoded_output)
 
     return {
         "status": "success",
-        "input_path": input_path,
-        "output_path": output_path,
+        "input_path": sanitize_log_text(input_path),
+        "output_path": sanitize_log_text(output_path) if output_path else None,
         "detected_encoding": detected_enc,
         "confidence": confidence,
         "target_encoding": target_encoding,
@@ -122,7 +147,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Normalized {res['input_path']} ({res['detected_encoding']} -> {res['target_encoding']}, {res['normalized_bytes']} bytes)")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(sanitize_log_text(f"Error: {exc}\n"))
         return 1
 
 

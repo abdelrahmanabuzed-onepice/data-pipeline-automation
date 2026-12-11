@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import os
 import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from data_pipeline_automation.tools._privacy import (
+    atomic_write_text,
     csv_safe_cell,
+    open_safe_input_text,
     sanitize_log_text,
+    validate_safe_input_path,
+    validate_safe_output_path,
 )
 
 _ARABIC_DIGITS_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_BIDI_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+")
 
 EMAIL_REGEX = re.compile(
     r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$"
@@ -36,9 +42,10 @@ COUNTRY_PREFIX_MAP = {
 }
 
 
-def normalize_email(email_str: str) -> Dict[str, Any]:
+def normalize_email(email_str: Any) -> Dict[str, Any]:
     """Validate and normalize an email address to lowercase RFC standard format."""
-    clean = email_str.strip().lower()
+    raw_in = "" if email_str is None or isinstance(email_str, bool) else str(email_str)
+    clean = _BIDI_ZERO_WIDTH_RE.sub("", raw_in).strip().lower()
     valid = bool(EMAIL_REGEX.match(clean))
     domain = clean.split("@")[-1] if valid else ""
     local_part = clean.split("@")[0] if valid else ""
@@ -64,11 +71,13 @@ def normalize_email(email_str: str) -> Dict[str, Any]:
     }
 
 
-def normalize_phone(phone_str: str, default_country: str = "US") -> Dict[str, Any]:
-    """Normalize a phone number (including MENA trunk 0 / 00 / Arabic numerals) to E.164."""
-    raw = phone_str.strip().translate(_ARABIC_DIGITS_TRANS)
+def normalize_phone(phone_str: Any, default_country: str = "US") -> Dict[str, Any]:
+    """Normalize a phone number (including MENA trunk 0 / 00 / Arabic numerals / bidi marks) to E.164."""
+    raw_in = "" if phone_str is None or isinstance(phone_str, bool) else str(phone_str)
+    raw = _BIDI_ZERO_WIDTH_RE.sub("", raw_in).strip().translate(_ARABIC_DIGITS_TRANS)
     digits = re.sub(r"\D", "", raw)
-    country_code = COUNTRY_PREFIX_MAP.get(default_country.upper(), "1")
+    country_key = default_country.strip().upper() if isinstance(default_country, str) else "US"
+    country_code = COUNTRY_PREFIX_MAP.get(country_key, "1")
 
     normalized = ""
     valid = False
@@ -103,7 +112,7 @@ def normalize_phone(phone_str: str, default_country: str = "US") -> Dict[str, An
         "normalized": normalized if valid else "",
         "valid": valid,
         "digits_only": digits,
-        "inferred_country": default_country.upper(),
+        "inferred_country": country_key,
     }
 
 
@@ -127,6 +136,11 @@ def execute_phone_email_normalizer(
     Returns:
         Structured dictionary containing normalization output.
     """
+    if input_path is not None:
+        validate_safe_input_path(input_path, field_name="input_path")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
+
     records: List[Dict[str, Any]] = []
 
     if email or phone:
@@ -137,14 +151,30 @@ def execute_phone_email_normalizer(
             item["phone"] = normalize_phone(phone, default_country=default_country)
         records.append(item)
 
-    if input_path and os.path.isfile(input_path):
-        with open(input_path, mode="r", encoding="utf-8-sig", errors="replace", newline="") as f:
+    if input_path:
+        with open_safe_input_text(input_path, field_name="input_path", encoding="utf-8-sig", errors="replace", newline="") as f:
             reader = csv.DictReader(f)
             fieldnames = list(reader.fieldnames or [])
             
-            # Find candidate columns
-            phone_col = next((c for c in fieldnames if "phone" in c.lower() or "mobile" in c.lower() or "tel" in c.lower()), None)
-            email_col = next((c for c in fieldnames if "email" in c.lower() or "mail" in c.lower()), None)
+            # Find candidate columns (skip synthetic normalized columns during idempotent re-runs)
+            phone_col = next(
+                (
+                    c
+                    for c in fieldnames
+                    if c.lower() != "normalized_phone"
+                    and ("phone" in c.lower() or "mobile" in c.lower() or "tel" in c.lower())
+                ),
+                None,
+            )
+            email_col = next(
+                (
+                    c
+                    for c in fieldnames
+                    if c.lower() != "normalized_email"
+                    and ("email" in c.lower() or "mail" in c.lower())
+                ),
+                None,
+            )
 
             batch_rows = []
             for row in reader:
@@ -165,14 +195,18 @@ def execute_phone_email_normalizer(
                 }
                 batch_rows.append(safe_row)
 
-            if output_path and batch_rows:
-                os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-                out_fields = list(fieldnames) + ["normalized_phone", "phone_valid", "normalized_email", "email_valid"]
+            if output_path:
+                out_fields = list(
+                    dict.fromkeys(
+                        list(fieldnames) + ["normalized_phone", "phone_valid", "normalized_email", "email_valid"]
+                    )
+                )
                 out_enc = "utf-8-sig" if excel_bom else "utf-8"
-                with open(output_path, mode="w", encoding=out_enc, newline="") as out_f:
-                    writer = csv.DictWriter(out_f, fieldnames=out_fields)
-                    writer.writeheader()
-                    writer.writerows(batch_rows)
+                buf = io.StringIO()
+                writer = csv.DictWriter(buf, fieldnames=out_fields)
+                writer.writeheader()
+                writer.writerows(batch_rows)
+                atomic_write_text(output_path, buf.getvalue(), encoding=out_enc, newline="")
 
             return {
                 "status": "success",
@@ -221,7 +255,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(res)
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(sanitize_log_text(f"Error: {exc}\n"))
         return 1
 
 

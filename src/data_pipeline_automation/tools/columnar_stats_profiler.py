@@ -8,6 +8,14 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
+from data_pipeline_automation.tools._privacy import (
+    atomic_write_text,
+    open_safe_input_text,
+    sanitize_log_text,
+    validate_safe_input_path,
+    validate_safe_output_path,
+)
+
 
 def execute_columnar_stats_profiler(
     input_path: str,
@@ -24,10 +32,13 @@ def execute_columnar_stats_profiler(
     Returns:
         Structured dictionary containing statistical profiles for each column.
     """
-    if not os.path.isfile(input_path):
-        raise FileNotFoundError(f"Input file not found: {input_path}")
+    if max_sample_rows is not None and (isinstance(max_sample_rows, bool) or not isinstance(max_sample_rows, int) or max_sample_rows < 1):
+        raise ValueError("max_sample_rows must be a positive integer.")
+    validate_safe_input_path(input_path, field_name="input_path")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
 
-    with open(input_path, mode="r", encoding="utf-8", errors="replace") as f:
+    with open_safe_input_text(input_path, field_name="input_path", encoding="utf-8-sig", errors="replace", newline="") as f:
         reader = csv.reader(f)
         header = next(reader, None)
         if not header:
@@ -62,9 +73,12 @@ def execute_columnar_stats_profiler(
         if non_nulls:
             try:
                 num_vals = [float(v) for v in non_nulls]
+                if not all(math.isfinite(x) for x in num_vals):
+                    raise ValueError("non-finite")
                 col_type = "integer" if all(v.is_integer() for v in num_vals) else "float"
                 is_numeric = True
             except ValueError:
+                num_vals = []
                 if all(v.lower() in ("true", "false", "1", "0") for v in non_nulls):
                     col_type = "boolean"
                 else:
@@ -98,16 +112,14 @@ def execute_columnar_stats_profiler(
 
     result = {
         "status": "success",
-        "input_path": input_path,
+        "input_path": sanitize_log_text(input_path),
         "total_rows_scanned": row_count,
         "column_count": len(columns),
         "columns": profile_report,
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -136,7 +148,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Profiled {res['column_count']} columns across {res['total_rows_scanned']} rows")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(sanitize_log_text(f"Error: {exc}\n"))
         return 1
 
 
